@@ -1910,6 +1910,68 @@ async def test_slow_snapshot_outlives_caption_deadline(worker, worker_clock, mqt
     assert worker.caption_last_success_at is not None
 
 
+@pytest.mark.parametrize("mode", ["caption", "snapshot", "webhook"])
+async def test_video_delivery_preserves_camera_order_without_blocking_other_cameras(worker, mqtt_client, mode):
+    config = worker.config.notifier
+    if mode == "webhook":
+        config.webhook_url = "http://192.0.2.20/hook"
+    else:
+        config.mqtt_host = "192.0.2.30"
+        config.mqtt_snapshot = mode == "snapshot"
+    worker.notifier = EventNotifier(config)
+    worker.config.embeddings.enabled = False
+    worker._extract_frame.side_effect = [b"A", b"B", b"C"]
+    started = asyncio.Event()
+    release = asyncio.Event()
+    other = asyncio.Event()
+    sent = []
+
+    async def hold_first():
+        if not started.is_set():
+            started.set()
+            await release.wait()
+
+    async def connect():
+        await hold_first()
+        return mqtt_client
+
+    async def webhook(payload, **kwargs):
+        await hold_first()
+        record(payload["eventId"])
+
+    def record(event):
+        sent.append(event)
+        if event == "C":
+            other.set()
+
+    async def publish(topic, payload, *, retain):
+        assert not retain
+        if topic.endswith("/snapshot"):
+            sent.append(payload)
+        else:
+            record(json.loads(payload)["eventId"])
+
+    mqtt_client.__aenter__.side_effect = connect
+    mqtt_client.publish.side_effect = publish
+    worker.notifier._send_webhook = AsyncMock(side_effect=webhook)
+    async with running(worker), asyncio.timeout(3):
+        for event in "ABC":
+            request = caption_request(event)
+            request["payload"]["camera"] = "other" if event == "C" else "gate"
+            await worker.submit(request)
+            if event == "A":
+                await started.wait()
+        await other.wait()
+        assert [c.args[1]["eventId"] for c in worker._post_ram_callback.await_args_list] == list("ABC")
+        assert worker.completed == 3 and worker.active == worker.failed == 0
+        assert sent == (["C", b"C"] if mode == "snapshot" else ["C"])
+        release.set()
+        await worker._queue.join()
+
+    assert sent == (["C", b"C", "A", b"A", "B", b"B"] if mode == "snapshot" else list("CAB"))
+    assert worker._delivery_count == worker._delivery_bytes == 0
+
+
 @pytest.mark.parametrize("limit", ["count", "bytes", "shutdown"])
 async def test_bounded_delivery_keeps_oldest_caption_snapshot_pairs(worker, mqtt_client, monkeypatch, limit):
     worker.config.embeddings.enabled = False

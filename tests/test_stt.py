@@ -23,7 +23,7 @@ import numpy as np
 import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestServer
-from keystone_perception.vlm import CameraNotAllowedError
+from keystone_perception.vlm import CameraNotAllowedError, VisionResult
 
 from keystone import stt as stt_mod
 from keystone.config import Config, SttConfig, load_config
@@ -45,7 +45,6 @@ from keystone.stt import (
     mel_filters,
     parse_openai_segments,
 )
-from keystone.vlm import VisionResult
 from keystone.worker import WorkerService
 
 FFMPEG = shutil.which("ffmpeg")
@@ -1433,6 +1432,55 @@ async def test_transcript_byte_limit_counts_utf8(speech_job, mqtt_client, field,
     assert worker._delivery_count == worker._delivery_bytes == 0
     worker._post_json_callback.assert_awaited_once()
     mqtt_client.publish.assert_not_awaited()
+
+
+async def test_speech_bypasses_same_camera_video_backlog_and_shutdown_discards_it(speech_job, mqtt_client):
+    worker, body = speech_job
+    worker.config.embeddings.enabled = False
+    worker.vision = SimpleNamespace(
+        enabled=True, describe=AsyncMock(return_value=VisionResult(description="Parcel."))
+    )
+    worker._fetch_bytes = AsyncMock(return_value=b"video")
+    worker._extract_frame = AsyncMock(return_value=b"jpeg")
+    started = asyncio.Event()
+    second_processed = asyncio.Event()
+    published = asyncio.Event()
+
+    def callback(url, payload, **kwargs):
+        if payload["eventId"] == "second":
+            second_processed.set()
+
+    async def stall(*args, **kwargs):
+        started.set()
+        await asyncio.Event().wait()
+
+    worker._post_ram_callback = AsyncMock(side_effect=callback)
+    worker.notifier._send_webhook.side_effect = stall
+    mqtt_client.publish.side_effect = lambda *args, **kwargs: published.set()
+    await worker.start()
+    try:
+        async with asyncio.timeout(3):
+            for event in ("first", "second"):
+                video = {
+                    "camera": body["camera"], "event": event, "ramType": "video", "reqUrl": "/export",
+                    "start": 1000, "end": 5000, "keyMoments": [3000], "thumbnailMeta": [],
+                }
+                await worker.submit({"command": "recognizeKeyFrames", "payload": video})
+                await (started if event == "first" else second_processed).wait()
+            await worker.submit({"command": "speechToText", "payload": body})
+            await published.wait()
+            assert mqtt_client.publish.await_args.args[0] == "home/events/cam-1/transcript"
+            assert worker.completed == 3 and worker.failed == worker.active == 0
+            assert worker._post_ram_callback.await_count == 2
+            assert worker._delivery_count == 2
+    finally:
+        await worker.stop()
+
+    await asyncio.wait_for(worker._queue.join(), 1)
+    worker.notifier._send_webhook.assert_awaited_once()
+    mqtt_client.publish.assert_awaited_once()
+    assert not worker._waiting_videos
+    assert worker._delivery_count == worker._delivery_bytes == 0
 
 
 async def test_two_stalled_transcripts_leave_workers_free_for_manual_summary(speech_job, mqtt_client, worker_clock):

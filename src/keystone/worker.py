@@ -500,17 +500,19 @@ class _Delivery:
     operation: str
     arguments: bytes
     thumbnail_jpeg: bytes | None
+    video_camera: bytes | None
 
     @property
     def size(self) -> int:
-        return len(self.arguments) + len(self.thumbnail_jpeg or b"")
+        return len(self.arguments) + len(self.thumbnail_jpeg or b"") + len(self.video_camera or b"")
 
     async def send(self, notifier: EventNotifier) -> None:
         arguments = json.loads(self.arguments)
-        if self.operation == "speechToText":
+        if self.video_camera is None:
             await notifier.notify_transcript(**arguments)
         else:
-            await notifier.notify(**arguments, thumbnail_jpeg=self.thumbnail_jpeg)
+            camera_id = self.video_camera.decode(errors="surrogatepass")
+            await notifier.notify(**arguments, camera_id=camera_id, thumbnail_jpeg=self.thumbnail_jpeg)
 
 
 def _job_category(operation: str) -> str:
@@ -1709,7 +1711,9 @@ class WorkerService:
         self._tasks: list[asyncio.Task[None]] = []
         self._delivery_tasks: list[asyncio.Task[None]] = []
         self._delivery_queue: asyncio.Queue[_Delivery] = asyncio.Queue(maxsize=_NOTIFICATION_MAX_COUNT)
-        # Both limits include deliveries already taken by a consumer.
+        # Only the first video per camera is runnable. Speech never waits on a camera.
+        self._waiting_videos: dict[bytes, deque[_Delivery]] = {}
+        # Both limits include waiting, runnable and in-flight deliveries.
         self._delivery_count = 0
         self._delivery_bytes = 0
         self.notifications_dropped = 0
@@ -3457,24 +3461,41 @@ class WorkerService:
         jpeg = arguments.pop("thumbnail_jpeg", None)
         if jpeg is not None and not self.notifier.wants_thumbnail:
             jpeg = None
-        available = _NOTIFICATION_MAX_BYTES - self._delivery_bytes - len(jpeg or b"")
-        if self._delivery_count >= _NOTIFICATION_MAX_COUNT or available <= 0:
+        available = _NOTIFICATION_MAX_BYTES - self._delivery_bytes
+        if self._delivery_count >= _NOTIFICATION_MAX_COUNT or len(jpeg or b"") >= available:
             self.notifications_dropped += 1
             return False
+        camera = None
+        if operation != "speechToText":
+            camera = arguments.pop("camera_id").encode(errors="surrogatepass")
         data = json.dumps(arguments, ensure_ascii=False, separators=(",", ":")).encode(
             "utf-8", errors="backslashreplace"
         )
-        if len(data) > available:
+        delivery = _Delivery(operation, data, jpeg, camera)
+        if delivery.size > available:
             self.notifications_dropped += 1
             return False
 
-        delivery = _Delivery(operation, data, jpeg)
-        self._delivery_queue.put_nowait(delivery)
+        if camera is not None and camera in self._waiting_videos:
+            self._waiting_videos[camera].append(delivery)
+        else:
+            if camera is not None:
+                self._waiting_videos[camera] = deque()
+            self._delivery_queue.put_nowait(delivery)
         self._delivery_count += 1
         self._delivery_bytes += delivery.size
         return True
 
     def _finish_delivery(self, delivery: _Delivery) -> None:
+        # Promote before task_done so join and the shutdown drain include every successor.
+        if (camera := delivery.video_camera) is not None:
+            waiting = self._waiting_videos.pop(camera)
+            if waiting:
+                successor = waiting.popleft()
+                # Keep the key owned by a delivery still charged to the byte limit.
+                assert successor.video_camera is not None
+                self._waiting_videos[successor.video_camera] = waiting
+                self._delivery_queue.put_nowait(successor)
         self._delivery_count -= 1
         self._delivery_bytes -= delivery.size
         self._delivery_queue.task_done()
