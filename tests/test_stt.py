@@ -13,6 +13,7 @@ import socket
 import ssl
 import subprocess
 import sys
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
@@ -44,6 +45,7 @@ from keystone.stt import (
     mel_filters,
     parse_openai_segments,
 )
+from keystone.vlm import VisionResult
 from keystone.worker import WorkerService
 
 FFMPEG = shutil.which("ffmpeg")
@@ -1323,15 +1325,15 @@ class _MockProtectMedia:
 
 async def _run_one_job(worker: WorkerService, body: dict) -> None:
     worker._export_retry_delays = (0.0, 0.01, 0.02)
-    worker._session = aiohttp.ClientSession()
-    loop_task = asyncio.create_task(worker._worker_loop())
+    await worker.start()
     try:
+        # The local Protect fixture serves plain HTTP instead of pinned TLS.
+        await worker._session.close()
+        worker._session = aiohttp.ClientSession()
         await worker.submit({"command": "speechToText", "payload": body})
         await asyncio.wait_for(worker._queue.join(), timeout=30)
     finally:
-        loop_task.cancel()
-        await asyncio.gather(loop_task, return_exceptions=True)
-        await worker._session.close()
+        await worker.stop()
 
 
 @pytest.fixture
@@ -1380,13 +1382,17 @@ async def test_mqtt_transcript_after_protect_and_activity(speech_job, mqtt_clien
         "transcript": transcript,
     }
     worker.notifier._send_webhook.assert_not_awaited()
+    assert worker._delivery_count == worker._delivery_bytes == 0
+    assert worker.status()["notificationsDropped"] == 0
     if broker_error:
         assert "MQTT notification failed: broker unavailable" in caplog.text
 
 
 @pytest.mark.parametrize("reason", ["disabled", "no_broker", "empty", "excluded", "failure"])
-async def test_mqtt_transcript_skips_ineligible_jobs(speech_job, mqtt_client, reason, caplog):
+async def test_mqtt_transcript_skips_ineligible_jobs(speech_job, mqtt_client, reason, caplog, monkeypatch):
     worker, body = speech_job
+    # Any attempted admission would overflow, including an empty transcript.
+    monkeypatch.setattr("keystone.worker._NOTIFICATION_MAX_BYTES", 1)
     if reason == "disabled":
         worker.config.notifier.mqtt_transcript = False
         worker.config.notifier.mqtt_snapshot = True
@@ -1406,6 +1412,102 @@ async def test_mqtt_transcript_skips_ineligible_jobs(speech_job, mqtt_client, re
     worker._post_json_callback.assert_awaited_once()
     mqtt_client.publish.assert_not_awaited()
     worker.notifier._send_webhook.assert_not_awaited()
+    assert worker.status()["notificationsDropped"] == 0
+
+
+@pytest.mark.parametrize("field", ["transcript", "camera_name"])
+async def test_transcript_byte_limit_counts_utf8(speech_job, mqtt_client, field, monkeypatch):
+    worker, body = speech_job
+    monkeypatch.setattr("keystone.worker._NOTIFICATION_MAX_BYTES", 1024)
+    text = "🌲" * 500
+    if field == "transcript":
+        worker.stt.segments = [SttSegment(0, 500, text)]
+    else:
+        worker.camera_name_lookup = lambda _: text
+
+    await _run_one_job(worker, body)
+
+    assert worker.completed == worker.stt_completed == 1
+    assert worker.failed == worker.stt_failed == 0
+    assert worker.status()["notificationsDropped"] == 1
+    assert worker._delivery_count == worker._delivery_bytes == 0
+    worker._post_json_callback.assert_awaited_once()
+    mqtt_client.publish.assert_not_awaited()
+
+
+async def test_two_stalled_transcripts_leave_workers_free_for_manual_summary(speech_job, mqtt_client, worker_clock):
+    worker, body = speech_job
+    worker.config.embeddings.enabled = False
+    worker._fetch_bytes = AsyncMock(return_value=b"\xff\xd8\xff")
+    connected = asyncio.Queue()
+    release = asyncio.Event()
+    summary = asyncio.Event()
+    clients = [mqtt_client, AsyncMock()]
+    sys.modules["aiomqtt"].Client.side_effect = clients
+
+    async def connect(client):
+        connected.put_nowait(client)
+        await release.wait()
+        return client
+
+    for client in clients:
+        client.__aenter__.side_effect = partial(connect, client)
+
+    async def describe(*args, **kwargs):
+        assert kwargs["summary_only"]
+        worker_clock.elapsed += 6
+        return VisionResult(description="Motion in the yard.")
+
+    def callback(url, payload):
+        if url.endswith("/result"):
+            summary.set()
+
+    worker.vision = SimpleNamespace(enabled=True, describe=describe)
+    worker._post_json_callback.side_effect = callback
+    await worker.start()
+    try:
+        async with asyncio.timeout(10):
+            for event in ("first", "second"):
+                await worker.submit({"command": "speechToText", "payload": {**body, "event": event}})
+            await connected.get()
+            await connected.get()
+            assert len(worker._tasks) == len(worker._delivery_tasks) == 2
+            assert worker.completed == worker.stt_completed == worker._delivery_count == 2
+            assert worker.status()["stt"] == worker.active == worker.live_active == 0
+            assert worker._post_json_callback.await_count == 2
+            await worker.submit({
+                "command": "RequestAI",
+                "payload": {
+                    "targetUri": ":7968/on_demand_inference",
+                    "timeoutMs": 15_000,
+                    "resUrl": "/result",
+                    "payload": {"cameraId": "cam", "eventId": "manual", "videoUrl": "/media"},
+                },
+            })
+            await summary.wait()
+            assert worker._post_json_callback.await_args.args[1] == {"description": "Motion in the yard."}
+            assert (worker.completed, worker.failed, worker.active) == (3, 0, 0)
+            assert worker._delivery_count == 2
+            for client in clients:
+                client.publish.assert_not_awaited()
+                client.__aexit__.assert_not_awaited()
+            release.set()
+            await worker._queue.join()
+    finally:
+        await worker.stop()
+
+    assert worker._delivery_count == worker._delivery_bytes == 0
+    assert worker.status()["notificationsDropped"] == 0
+    assert worker._post_json_callback.await_count == len(worker.recent_activity) == 3
+    delivered = []
+    for client in clients:
+        client.publish.assert_awaited_once()
+        client.__aexit__.assert_awaited_once()
+        topic, payload = client.publish.await_args.args
+        assert topic == "home/events/cam-1/transcript"
+        assert client.publish.await_args.kwargs == {"retain": False}
+        delivered.append(json.loads(payload)["eventId"])
+    assert sorted(delivered) == ["first", "second"]
 
 
 @pytest.mark.parametrize("outcome", ["delivered", "timeout", "shutdown"])
@@ -1431,6 +1533,8 @@ async def test_slow_transcript_after_success(speech_job, mqtt_client, worker_clo
         worker._post_json_callback.assert_awaited_once()
         assert len(worker.recent_activity) == 1
         assert worker.completed == worker.stt_completed == 1
+        assert worker.status()["stt"] == worker.active == 0
+        assert worker._delivery_count == 1 and worker._delivery_bytes > 0
         worker_clock.elapsed = 121
         await asyncio.sleep(0.01)
         assert not finished.is_set()
@@ -1448,6 +1552,8 @@ async def test_slow_transcript_after_success(speech_job, mqtt_client, worker_clo
     mqtt_client.publish.assert_awaited_once()
     assert worker.active == worker.failed == worker.stt_failed == 0
     assert worker.completed == worker.stt_completed == 1
+    assert worker._delivery_count == worker._delivery_bytes == 0
+    assert worker.status()["notificationsDropped"] == 0
     assert ("Notification for speechToText failed: TimeoutError" in caplog.text) == (outcome == "timeout")
 
 

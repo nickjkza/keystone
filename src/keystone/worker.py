@@ -412,6 +412,8 @@ ENHANCE_RES_PATH = "/internal/aiprocessors/image/enhanced"
 _PROTECT_CAPTION_BUDGET_S = 120.0
 _LOCAL_CAPTION_BUDGET_S = 600.0
 _NOTIFICATION_TIMEOUT_S = 30.0
+_NOTIFICATION_MAX_COUNT = 32
+_NOTIFICATION_MAX_BYTES = 8 * 1024 * 1024
 _LATE_CALLBACK_GRACE_S = 15.0
 _ENHANCE_BUDGET_SECONDS = 90.0
 _STT_BUDGET_SECONDS = 120.0
@@ -490,7 +492,25 @@ def append_activity(
 _EVENT_CAPTIONS = frozenset({"recognizeKeyFrames", "describeImage"})
 #: Worker operations that produce a vision caption (the dashboard's "Vision captions").
 _CAPTION_OPERATIONS = _EVENT_CAPTIONS | {"on_demand"}
-_Notification = Callable[[], Awaitable[None]]
+_Notification = partial[Awaitable[None]]
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class _Delivery:
+    operation: str
+    arguments: bytes
+    thumbnail_jpeg: bytes | None
+
+    @property
+    def size(self) -> int:
+        return len(self.arguments) + len(self.thumbnail_jpeg or b"")
+
+    async def send(self, notifier: EventNotifier) -> None:
+        arguments = json.loads(self.arguments)
+        if self.operation == "speechToText":
+            await notifier.notify_transcript(**arguments)
+        else:
+            await notifier.notify(**arguments, thumbnail_jpeg=self.thumbnail_jpeg)
 
 
 def _job_category(operation: str) -> str:
@@ -1687,6 +1707,12 @@ class WorkerService:
         self.retro_images_skipped = 0
         self._seq = itertools.count()
         self._tasks: list[asyncio.Task[None]] = []
+        self._delivery_tasks: list[asyncio.Task[None]] = []
+        self._delivery_queue: asyncio.Queue[_Delivery] = asyncio.Queue(maxsize=_NOTIFICATION_MAX_COUNT)
+        # Both limits include deliveries already taken by a consumer.
+        self._delivery_count = 0
+        self._delivery_bytes = 0
+        self.notifications_dropped = 0
         self._session: aiohttp.ClientSession | None = None
         self._vlm_gate = _VlmGate(config.vision.max_concurrency)
         self._verify_vectors: dict[str, list[float]] | None = None
@@ -3131,6 +3157,7 @@ class WorkerService:
             "active": self.active,
             "completed": self.completed,
             "failed": self.failed,
+            "notificationsDropped": self.notifications_dropped,
             "captionConsecutiveFailed": self.caption_consecutive_failed,
             "captionLastError": self.caption_last_error,
             "captionLastErrorAt": self.caption_last_error_at,
@@ -3181,6 +3208,10 @@ class WorkerService:
         )
         if self.lpr_reader is not None:
             self.lpr_reader.start()
+        for idx in range(2):
+            self._delivery_tasks.append(
+                asyncio.create_task(self._delivery_loop(), name=f"keystone-delivery-{idx}")
+            )
         worker_count = max(2, self.config.vision.max_concurrency + 1)
         for idx in range(worker_count):
             self._tasks.append(
@@ -3188,11 +3219,15 @@ class WorkerService:
             )
 
     async def stop(self) -> None:
-        for task in self._tasks:
+        tasks = [*self._tasks, *self._delivery_tasks]
+        for task in tasks:
             task.cancel()
-        if self._tasks:
-            await asyncio.gather(*self._tasks, return_exceptions=True)
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
         self._tasks.clear()
+        self._delivery_tasks.clear()
+        while not self._delivery_queue.empty():
+            self._finish_delivery(self._delivery_queue.get_nowait())
         if self._session is not None and not self._session.closed:
             await self._session.close()
         self._session = None
@@ -3409,6 +3444,54 @@ class WorkerService:
             self._work_ready.clear()
             await self._work_ready.wait()
 
+    def _enqueue_notification(self, operation: str, notify: _Notification) -> bool:
+        """Transfer the live job's drain obligation only if the whole notification fits."""
+        if not self.notifier.enabled:
+            return False
+        if operation == "speechToText" and (
+            not self.notifier.transcript_enabled or not notify.keywords["transcript"]
+        ):
+            return False
+
+        arguments = notify.keywords.copy()
+        jpeg = arguments.pop("thumbnail_jpeg", None)
+        if jpeg is not None and not self.notifier.wants_thumbnail:
+            jpeg = None
+        available = _NOTIFICATION_MAX_BYTES - self._delivery_bytes - len(jpeg or b"")
+        if self._delivery_count >= _NOTIFICATION_MAX_COUNT or available <= 0:
+            self.notifications_dropped += 1
+            return False
+        data = json.dumps(arguments, ensure_ascii=False, separators=(",", ":")).encode(
+            "utf-8", errors="backslashreplace"
+        )
+        if len(data) > available:
+            self.notifications_dropped += 1
+            return False
+
+        delivery = _Delivery(operation, data, jpeg)
+        self._delivery_queue.put_nowait(delivery)
+        self._delivery_count += 1
+        self._delivery_bytes += delivery.size
+        return True
+
+    def _finish_delivery(self, delivery: _Delivery) -> None:
+        self._delivery_count -= 1
+        self._delivery_bytes -= delivery.size
+        self._delivery_queue.task_done()
+        self._queue.task_done()
+
+    async def _delivery_loop(self) -> None:
+        while True:
+            delivery = await self._delivery_queue.get()
+            try:
+                async with asyncio.timeout(_NOTIFICATION_TIMEOUT_S):
+                    await delivery.send(self.notifier)
+            except Exception as exc:
+                LOG.warning("Notification for %s failed: %s", delivery.operation, type(exc).__name__)
+            finally:
+                self._finish_delivery(delivery)
+                del delivery
+
     async def _worker_loop(self) -> None:
         while True:
             job, is_retro = await self._next_job()
@@ -3426,6 +3509,7 @@ class WorkerService:
             else:
                 self.live_active += 1
             ok = False
+            delivery_queued = False
             try:
                 if is_retro:
                     grace = 0.0
@@ -3480,15 +3564,14 @@ class WorkerService:
                     error,
                 )
             else:
-                # Delivery holds this worker, but cannot change a finished job's outcome.
+                # Admission happens after the processing deadline and success accounting.
                 if notify is not None:
                     try:
-                        async with asyncio.timeout(_NOTIFICATION_TIMEOUT_S):
-                            await notify()
+                        delivery_queued = self._enqueue_notification(job.operation, notify)
                     except Exception as exc:
                         LOG.warning("Notification for %s failed: %s", job.operation, type(exc).__name__)
                     finally:
-                        del notify  # Release the JPEG before waiting for the next job.
+                        del notify
             finally:
                 if is_caption:
                     self._active_captions -= 1
@@ -3515,9 +3598,11 @@ class WorkerService:
                         self._work_ready.set()
                 else:
                     self.live_active -= 1
-                    self._queue.task_done()
+                    if not delivery_queued:
+                        self._queue.task_done()
                 # Finish this worker's one optional write outside the Protect callback deadline.
                 await self._await_frame_write(job)
+                del job
 
     async def _fetch_bytes(self, url: str) -> bytes:
         data, headers = await self._fetch_media(url)

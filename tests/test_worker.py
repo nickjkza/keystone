@@ -1,4 +1,5 @@
 import asyncio
+import json
 import logging
 import shutil
 import time
@@ -61,7 +62,7 @@ def worker(tmp_path, request):
             embed_image_crops=AsyncMock(side_effect=lambda frame, boxes: [VECTOR for _ in boxes])
         ),
         RamTagVocabulary(),
-        SimpleNamespace(notify=AsyncMock()),
+        SimpleNamespace(enabled=True, wants_thumbnail=True, notify=AsyncMock()),
         client_ssl_context=None,
         media_fingerprint="00" * 32,
     )
@@ -1907,6 +1908,129 @@ async def test_slow_snapshot_outlives_caption_deadline(worker, worker_clock, mqt
     assert sent == ["keystone/events/cam-late", "keystone/events/cam-late/snapshot"]
     assert (worker.completed, worker.failed, worker.caption_consecutive_failed) == (1, 0, 0)
     assert worker.caption_last_success_at is not None
+
+
+@pytest.mark.parametrize("limit", ["count", "bytes", "shutdown"])
+async def test_bounded_delivery_keeps_oldest_caption_snapshot_pairs(worker, mqtt_client, monkeypatch, limit):
+    worker.config.embeddings.enabled = False
+    worker.config.notifier.mqtt_host = "192.0.2.30"
+    worker.config.notifier.mqtt_snapshot = True
+    worker.notifier = EventNotifier(worker.config.notifier)
+    events = ["first", "second", "pending", "dropped", "fresh"]
+    frames = []
+    for color in ("red", "green", "blue", "black", "white"):
+        image = BytesIO()
+        Image.new("RGB", (512, 512), color).save(image, format="JPEG")
+        frames.append(image.getvalue())
+    worker._extract_frame.side_effect = frames
+    if limit == "bytes":
+        # Three pairs fit, but a fourth JPEG alone would exceed the remaining space.
+        monkeypatch.setattr("keystone.worker._NOTIFICATION_MAX_BYTES", 3 * max(map(len, frames)) + 3000)
+    else:
+        monkeypatch.setattr("keystone.worker._NOTIFICATION_MAX_COUNT", 3)
+
+    started = asyncio.Queue()
+    release = asyncio.Event()
+    processed = asyncio.Event()
+
+    async def publish(topic, payload, *, retain):
+        assert not retain
+        if topic.endswith("/snapshot"):
+            started.put_nowait(payload)
+            await release.wait()
+
+    def callback(url, payload, **kwargs):
+        if payload["eventId"] == "dropped":
+            processed.set()
+
+    mqtt_client.publish.side_effect = publish
+    worker._post_ram_callback.side_effect = callback
+    async with running(worker), asyncio.timeout(3):
+        consumers = list(worker._delivery_tasks)
+        for event, frame in zip(events[:2], frames[:2], strict=True):
+            await worker.submit(caption_request(event))
+            assert await started.get() == frame
+        for event in events[2:4]:
+            await worker.submit(caption_request(event))
+        await processed.wait()
+        assert worker.status()["notificationsDropped"] == 1
+        assert worker.completed == worker.caption_count == worker._post_ram_callback.await_count == 4
+        assert worker.active == worker.live_active == worker.failed == 0
+        assert worker._delivery_count == 3 and worker._delivery_queue.qsize() == 1
+        assert worker._delivery_bytes > sum(map(len, frames[:3]))
+        assert [item["eventId"] for item in reversed(worker.recent_activity)] == events[:4]
+        drain = asyncio.create_task(worker._queue.join())
+        await asyncio.sleep(0)
+        assert not drain.done()
+        if limit == "shutdown":
+            await worker.stop()
+            assert all(task.cancelled() for task in consumers)
+            assert not worker._tasks and not worker._delivery_tasks
+        else:
+            release.set()
+        await drain
+        await worker._delivery_queue.join()
+        assert worker._delivery_count == worker._delivery_bytes == 0
+        if limit == "shutdown":
+            release.set()
+            await worker.start()
+            await worker.submit(caption_request("fresh"))
+            await worker._queue.join()
+
+    expected = [0, 1, 4] if limit == "shutdown" else [0, 1, 2]
+    calls = mqtt_client.publish.await_args_list
+    assert len(calls) == 2 * len(expected)
+    for index, caption, snapshot in zip(expected, calls[::2], calls[1::2], strict=True):
+        topic = f"keystone/events/cam-{events[index]}"
+        assert caption.args[0] == topic and json.loads(caption.args[1])["eventId"] == events[index]
+        assert snapshot == call(f"{topic}/snapshot", frames[index], retain=False)
+    assert worker.status()["notificationsDropped"] == 1
+    assert worker._delivery_count == worker._delivery_bytes == 0
+
+
+@pytest.mark.parametrize("mode", ["disabled", "caption_only", "snapshot", "webhook", "metadata"])
+async def test_notification_byte_limit_and_inactive_transports(worker, mqtt_client, monkeypatch, mode):
+    monkeypatch.setattr("keystone.worker._NOTIFICATION_MAX_BYTES", 1024)
+    config = worker.config.notifier
+    config.mqtt_host = "192.0.2.30" if mode not in ("disabled", "webhook") else ""
+    config.mqtt_snapshot = mode == "snapshot"
+    config.webhook_url = "http://192.0.2.20/hook" if mode == "webhook" else ""
+    worker.notifier = EventNotifier(config)
+    worker.notifier._send_webhook = AsyncMock()
+    worker._extract_frame.return_value = b"jpeg" * 1024
+    if mode == "metadata":
+        worker.vision.describe.return_value = VisionResult(
+            description="Motion in the yard.", attributes={"details": [{"label": "庭" * 500}]}
+        )
+
+    async with running(worker), asyncio.timeout(2):
+        await worker.submit(caption_request("event"))
+        await worker._queue.join()
+
+    assert worker.completed == worker.caption_count == len(worker.recent_activity) == 1
+    assert worker.failed == worker._delivery_count == worker._delivery_bytes == 0
+    assert worker.status()["notificationsDropped"] == int(mode in ("snapshot", "webhook", "metadata"))
+    worker.notifier._send_webhook.assert_not_awaited()
+    if mode == "caption_only":
+        mqtt_client.publish.assert_awaited_once()
+        assert mqtt_client.publish.await_args.args[0] == "keystone/events/cam-event"
+    else:
+        mqtt_client.publish.assert_not_awaited()
+
+
+async def test_delivery_exception_releases_capacity_and_preserves_job_success(worker, caplog):
+    worker.notifier.notify.side_effect = [RuntimeError("private credentials"), None]
+    async with running(worker), asyncio.timeout(2):
+        for event in ("first", "second"):
+            await worker.submit(caption_request(event))
+            await worker._queue.join()
+            assert worker._delivery_count == worker._delivery_bytes == 0
+            assert all(not task.done() for task in worker._delivery_tasks)
+
+    assert worker.notifier.notify.await_count == worker.completed == worker.caption_count == 2
+    assert worker.failed == worker.caption_consecutive_failed == worker.status()["notificationsDropped"] == 0
+    assert "Notification for recognizeKeyFrames failed: RuntimeError" in caplog.text
+    assert "private credentials" not in caplog.text
 
 
 @pytest.mark.parametrize("ram_type", ["videoWithRecognition", "image"])

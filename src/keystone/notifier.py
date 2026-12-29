@@ -43,6 +43,14 @@ class EventNotifier:
     def enabled(self) -> bool:
         return bool(self.config.webhook_url or self.config.mqtt_host)
 
+    @property
+    def transcript_enabled(self) -> bool:
+        return bool(self.config.mqtt_host and self.config.mqtt_transcript is True)
+
+    @property
+    def wants_thumbnail(self) -> bool:
+        return bool(self.config.webhook_url or (self.config.mqtt_host and self.config.mqtt_snapshot is True))
+
     async def close(self) -> None:
         if self._session is not None and not self._session.closed:
             await self._session.close()
@@ -97,7 +105,7 @@ class EventNotifier:
         timestamp_ms: int,
         transcript: str,
     ) -> None:
-        if not self.config.mqtt_host or self.config.mqtt_transcript is not True or not transcript:
+        if not self.transcript_enabled or not transcript:
             return
         payload = {
             "source": APP_SLUG,

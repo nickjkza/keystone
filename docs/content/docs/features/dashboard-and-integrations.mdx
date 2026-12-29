@@ -238,7 +238,7 @@ See [`notifier`](/docs/reference/configuration/core/#notifier) in the configurat
 
 Keystone sends one caption notification for each video event Protect asks the AI Key to process, after it has indexed and captioned the event. These are the same entries that appear as captions in the dashboard's Activity feed. Without a vision model, or when a caption is skipped for that camera or object type, `description` can be empty while `tags` and `identities` are still sent. Backfill, on-demand summaries and image-only events don't send notifications. Speech transcripts are optional and go only to MQTT.
 
-After processing succeeds, the same worker allows 30 seconds for notification delivery, including any webhook. A delivery timeout leaves the completed job and its Activity entry intact.
+After processing succeeds, Keystone queues notifications in memory for separate delivery. If the next notification would exceed the queue’s count or byte limit, Keystone drops it in full and counts the drop. Each delivery has a 30-second timeout, including any webhook. A drop or timeout leaves the completed job and its Activity entry intact.
 
 ### Payload [#payload]
 
